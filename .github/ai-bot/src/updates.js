@@ -1,4 +1,8 @@
-import {readFile,appendFile} from 'node:fs/promises';
+import {readFile,appendFile,mkdtemp,rm} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {GitHub,botOwned,responseWithRetry,temporaryStatus} from './github.js';
@@ -27,12 +31,65 @@ export function installation(data){
   return data;
 }
 // Anonymous access to one fixed public upstream. The destination token is never sent upstream.
+const execute=promisify(execFile);
+// Hosted runners may share an exhausted anonymous REST quota. Read Git objects
+// from a fresh bare repository instead; never check out or execute upstream code.
+export async function gitReleaseSnapshot(ref='main'){
+  if(ref!=='main'&&!sha(ref))throw new SafeError('UPDATE_SOURCE');
+  const directory=await mkdtemp(join(tmpdir(),'ai-bot-source-'));
+  const env={PATH:process.env.PATH,HOME:directory,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0'};
+  const git=async(args,maxBuffer=3000000)=>{
+    const {stdout}=await execute('git',['-c','core.hooksPath=/dev/null','-c','credential.helper=','-c','http.followRedirects=false','-c','protocol.allow=never','-c','protocol.https.allow=always',...args],{cwd:directory,env,encoding:'buffer',maxBuffer,timeout:60000});
+    return stdout;
+  };
+  try{
+    await git(['init','--bare','--template=','.']);
+    await git(['fetch','--depth=1','--no-tags',`https://github.com/${SOURCE}.git`,ref]);
+    const commit=(await git(['rev-parse','FETCH_HEAD'])).toString('ascii').trim();
+    if(!sha(commit)||(ref!=='main'&&commit!==ref))throw new SafeError('UPDATE_SOURCE');
+    const rows=(await git(['ls-tree','-r','-t','-l','-z',commit])).toString('utf8').split('\0').filter(Boolean);
+    const tree=rows.map(row=>{
+      const match=row.match(/^(\d{6}) (blob|tree) ([a-f0-9]{40}) +(-|\d+)\t([\s\S]+)$/);
+      if(!match)throw new SafeError('UPDATE_SOURCE');
+      return{mode:match[1],type:match[2],sha:match[3],size:match[4]==='-'?0:Number(match[4]),path:match[5]};
+    });
+    const entries=new Map(tree.map(entry=>[entry.path,entry])),blobs=new Map();let total=0;
+    const read=async path=>{
+      const entry=entries.get(path);
+      if(entry?.type!=='blob'||entry.mode!=='100644'||entry.size>128000)throw new SafeError('UPDATE_SOURCE');
+      if(blobs.has(entry.sha))return blobs.get(entry.sha);
+      total+=entry.size;if(total>1000000)throw new SafeError('UPDATE_SOURCE');
+      const bytes=await git(['cat-file','blob',entry.sha],128001);
+      if(bytes.length!==entry.size||createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')!==entry.sha)throw new SafeError('UPDATE_SOURCE');
+      const data={encoding:'base64',content:bytes.toString('base64')};blobs.set(entry.sha,data);return data;
+    };
+    const data=await read(MANIFEST);
+    const paths=manifest(JSON.parse(Buffer.from(data.content,'base64').toString('utf8')));
+    for(const path of paths)if(path!=='.github/ai-bot/config.json')await read(path);
+    const message=(await git(['show','-s','--format=%B',commit],64000)).toString('utf8');
+    return{commit,tree,blobs,message};
+  }catch{throw new SafeError('UPDATE_SOURCE');}finally{await rm(directory,{recursive:true,force:true});}
+}
 export class Upstream{
-  constructor(fetcher=fetch){this.fetcher=fetcher;}
+  constructor(fetcher=fetch,snapshot=gitReleaseSnapshot){this.fetcher=fetcher;this.snapshot=snapshot;}
+  async gitRequest(tail){
+    const ref=this.ref||'main';
+    this.gitData??=await this.snapshot(ref);
+    if(tail==='/commits/main'||tail===`/commits/${this.gitData.commit}`)return{sha:this.gitData.commit,commit:{message:this.gitData.message}};
+    if(tail===`/git/trees/${this.gitData.commit}?recursive=1`)return{tree:this.gitData.tree,truncated:false};
+    if(tail.startsWith('/git/blobs/')&&this.gitData.blobs.has(tail.split('/')[3]))return this.gitData.blobs.get(tail.split('/')[3]);
+    throw new SafeError('UPDATE_SOURCE');
+  }
   async request(tail){
-    if(!/^\/(?:commits\/main|git\/trees\/[a-f0-9]{40}\?recursive=1|git\/blobs\/[a-f0-9]{40})$/.test(tail))throw new SafeError('UPDATE_SOURCE');
+    if(!/^\/(?:commits\/(?:main|[a-f0-9]{40})|git\/trees\/[a-f0-9]{40}\?recursive=1|git\/blobs\/[a-f0-9]{40})$/.test(tail))throw new SafeError('UPDATE_SOURCE');
+    if(tail.startsWith('/git/trees/'))this.ref=tail.split('/')[3].split('?')[0];
+    if(/^\/commits\/[a-f0-9]{40}$/.test(tail))this.ref=tail.split('/')[2];
     try{
+      if(this.gitData)return await this.gitRequest(tail);
       const res=await responseWithRetry(this.fetcher,`https://api.github.com/repos/${SOURCE}${tail}`,{headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},redirect:'error',signal:AbortSignal.timeout(30000)});
+      if(res.status===429||(res.status===403&&res.headers.get('x-ratelimit-remaining')==='0')){
+        await res.body?.cancel();return await this.gitRequest(tail);
+      }
       if(!res.ok){await res.body?.cancel();throw new SafeError(temporaryStatus(res.status)?'API_UNAVAILABLE':'UPDATE_SOURCE');}
       const length=Number(res.headers.get('content-length')||0);if(length>3000000)throw new Error();
       const chunks=[];let used=0;
@@ -40,6 +97,16 @@ export class Upstream{
       return JSON.parse(Buffer.concat(chunks).toString('utf8'));
     }catch(error){throw error instanceof SafeError?error:new SafeError('UPDATE_SOURCE');}
   }
+}
+export async function updateCommitDetails(source,commit){
+  if(!sha(commit))throw new SafeError('UPDATE_SOURCE');
+  const data=await source.request(`/commits/${commit}`),message=data.commit?.message;
+  if(data.sha!==commit||typeof message!=='string'||!message.trim()||Buffer.byteLength(message)>40000)throw new SafeError('UPDATE_SOURCE');
+  const subject=message.split('\n')[0].replace(/\r$/,'');
+  if(!subject.trim())throw new SafeError('UPDATE_SOURCE');
+  // GitHub limits PR titles to 256 characters. Preserve the complete original
+  // commit message in the body even when the subject exceeds that limit.
+  return{title:[...subject].slice(0,256).join(''),details:`## 配布元コミット\n\n${message}\n\n[コミット](https://github.com/${SOURCE}/commit/${commit})`};
 }
 function treeMap(data){
   if(data.truncated||!Array.isArray(data.tree))throw new SafeError('UPDATE_SOURCE');
@@ -103,12 +170,14 @@ export async function authorizeUpdate(gh,event,env){
   if(approved!==current)throw new SafeError('STALE');
   return{number:n,commit:current,branch:repo.default_branch};
 }
-// Automatic proposals are authorized by the trusted scheduled/check job, not Issue text.
+const automaticEvent=(event,env)=>['schedule','workflow_dispatch'].includes(env.GITHUB_EVENT_NAME)
+  ||(env.GITHUB_EVENT_NAME==='push'&&!event.deleted&&event.ref===env.GITHUB_REF&&sha(env.GITHUB_SHA)&&event.after===env.GITHUB_SHA);
+// Automatic proposals are authorized by the trusted push/scheduled/check job, not Issue text.
 export async function authorizeAutomaticUpdate(gh,event,env){
-  if(env.AI_BOT_UPDATE_AUTOMATIC!=='true'||!['schedule','workflow_dispatch'].includes(env.GITHUB_EVENT_NAME))throw new SafeError('ACCESS');
+  if(env.AI_BOT_UPDATE_AUTOMATIC!=='true'||!automaticEvent(event,env))throw new SafeError('ACCESS');
   const repo=await gh.request(gh.path());
   if(event.repository?.full_name!==gh.repo||env.GITHUB_REF!==`refs/heads/${repo.default_branch}`)throw new SafeError('ACCESS');
-  if(env.GITHUB_EVENT_NAME==='workflow_dispatch'){
+  if(env.GITHUB_EVENT_NAME!=='schedule'){
     const role=await gh.request(gh.path(`/collaborators/${encodeURIComponent(env.GITHUB_ACTOR)}/permission`));
     if(!['admin','maintain','write'].includes(role.permission))throw new SafeError('ACCESS');
   }
@@ -159,7 +228,8 @@ export async function applyUpdate(gh,writer,event,env,state,source=new Upstream(
   if(!['runtime','full'].includes(scope))throw new SafeError('CONFIG');
   if(scope==='runtime')writer=gh;
   const marker=`<!-- ai-bot-update-pr:${auth.commit}${scope==='runtime'?':runtime':''} -->`;
-  const proposals=(await gh.list(gh.path('/pulls?state=all'))).filter(pr=>pr.body?.startsWith(marker+'\n')&&pr.head?.repo?.full_name===gh.repo&&pr.base?.repo?.full_name===gh.repo&&pr.base.ref===auth.branch&&/^ai-update\/(?:bot|issue-[1-9]\d*)-[a-f0-9]{12}-[1-9]\d*$/.test(pr.head.ref||''));
+  const appFull=`<!-- ai-bot-update-pr:${auth.commit}:runtime -->\n<!-- ai-bot-app-scope:full -->\n`;
+  const proposals=(await gh.list(gh.path('/pulls?state=all'))).filter(pr=>(pr.body?.startsWith(marker+'\n')||(scope==='full'&&pr.body?.startsWith(appFull)))&&pr.head?.repo?.full_name===gh.repo&&pr.base?.repo?.full_name===gh.repo&&pr.base.ref===auth.branch&&/^ai-update\/(?:bot|issue-[1-9]\d*)-[a-f0-9]{12}-[1-9]\d*$/.test(pr.head.ref||''));
   const existing=proposals.find(pr=>pr.state==='open');
   if(existing){await notify(`更新PRは ${proposalLink(gh,existing.number)} です。レビューしてマージするとBotが更新されます。`);return;}
   if(env.AI_BOT_UPDATE_AUTOMATIC==='true'&&proposals.some(pr=>pr.state==='closed')){await notify('この版の更新PRは既に閉じられています。同じ版のPRは自動で作り直しません。');return;}
@@ -169,13 +239,14 @@ export async function applyUpdate(gh,writer,event,env,state,source=new Upstream(
   const base=ref.object?.sha;if(!sha(base))throw new SafeError('ACCESS');
   if(env.GITHUB_SHA&&env.GITHUB_SHA!==base)throw new SafeError('STALE');
   const files=await updateFiles(gh,state,latest,source,base);
+  const commitDetails=await updateCommitDetails(source,auth.commit);
   const fresh=await authorizeRequest(gh,event,env);
   const freshRef=await gh.request(gh.path(`/git/ref/heads/${encodeURIComponent(auth.branch)}`));
   if(fresh.commit!==auth.commit||freshRef.object?.sha!==base)throw new SafeError('STALE');
   if(scope==='runtime'&&Object.entries(latest.files).every(([path,hash])=>state.files[path]===hash)&&Object.keys(state.files).length===Object.keys(latest.files).length){await notify('Bot本体の更新はありません。Actions定義の変更は手動更新の対象です。');return;}
   const id=createHash('sha256').update(auth.commit+(scope==='runtime'?':runtime':'')).digest('hex');
   const workflowNote=scope==='runtime'?`\n\n更新範囲: Bot本体のみ（GITHUB_TOKENを使用）。Actions定義は変更していません。${latest.manualWorkflows.length?'\n手動更新が必要なActions定義:\n'+latest.manualWorkflows.map(path=>'- '+path).join('\n'):' 現在、Actions定義の更新差分はありません。'}\nActions定義の変更に依存する新機能は、手動更新するまで利用できない場合があります。導入記録のコミットSHAは本体の配布元を示し、全ファイルの一括更新を意味しません。`:'';
-  await createLinkedProposal(writer,{kind:'update',issue:auth.number,runId:env.GITHUB_RUN_ID,sha:base,id,base:auth.branch,title:scope==='runtime'?'chore: update GitHub AI Bot runtime':'chore: update GitHub AI Bot',body:`${marker}\n${auth.number?`Refs #${auth.number}\n`:''}\n[配布元の変更](https://github.com/${SOURCE}/compare/${state.commit}...${auth.commit})\n\nAI使用: なし（配布元ファイルの更新）。\n\nBot専用ファイルを更新します。設定とAPIキーは保持します。取得ファイルのGit blobハッシュと更新対象の導入済みファイルの一致を検査しました。${workflowNote}上流コード・コマンド・インストーラーは実行していません。更新PRの差分とCIを人間がレビューしてください。自動マージは行いません。`,files,notify:pr=>notify(`更新PRを ${proposalLink(gh,pr.number)} に作成しました。差分とCIを確認してからマージしてください。`)});
+  await createLinkedProposal(writer,{kind:'update',issue:auth.number,runId:env.GITHUB_RUN_ID,sha:base,id,base:auth.branch,title:commitDetails.title,body:`${marker}\n${auth.number?`Refs #${auth.number}\n`:''}\n${commitDetails.details}\n\n[配布元の変更](https://github.com/${SOURCE}/compare/${state.commit}...${auth.commit})\n\nAI使用: なし（配布元ファイルの更新）。\n\nBot専用ファイルを更新します。設定とAPIキーは保持します。取得ファイルのGit blobハッシュと更新対象の導入済みファイルの一致を検査しました。${workflowNote}上流コード・コマンド・インストーラーは実行していません。更新PRの差分とCIを人間がレビューしてください。自動マージは行いません。`,files,notify:pr=>notify(`更新PRを ${proposalLink(gh,pr.number)} に作成しました。差分とCIを確認してからマージしてください。`)});
 }
 export async function loadInstallation(gh,event,env,action){
   const auth=action==='apply'?await authorizeRequest(gh,event,env):null;
@@ -194,7 +265,19 @@ export function updateContext(gh,event,env,repo){
   if(event.repository?.full_name!==gh.repo)throw new SafeError('UPDATE_REPOSITORY');
   if(env.GITHUB_REF!==`refs/heads/${repo.default_branch}`)throw new SafeError('UPDATE_BRANCH');
 }
-export function updateError(error){
+export function updateError(error,env={}){
+  if(error?.code==='PR'){
+    const repo=typeof env.GITHUB_REPOSITORY==='string'&&/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(env.GITHUB_REPOSITORY)?env.GITHUB_REPOSITORY:null;
+    const settings=repo?`\n設定画面: https://github.com/${repo}/settings/actions#workflow-permissions`:'';
+    const full=env.AI_BOT_UPDATE_SCOPE==='full';
+    return '更新PRを作成できませんでした。次の設定を確認してください。\n'
+      +'1. 導入先の Settings → Actions → General → Workflow permissions で「Allow GitHub Actions to create and approve pull requests」を有効にし、Saveします。'+settings+'\n'
+      +'   GitHubではPR作成とレビュー承認が共通の設定ですが、Botはレビュー承認しません。\n'
+      +'2. .github/workflows/bot-updates.yml の update-pr ジョブに contents: write と pull-requests: write が必要です。リポジトリ全体の既定権限をwriteに変更する必要はありません。\n'
+      +'3. 設定が変更できない場合は、リポジトリ管理者に確認してください。組織のポリシーで制限されている場合は組織管理者の対応が必要です。\n'
+      +(full?'4. scope=fullでは、導入先限定の AI_BOT_UPDATE_TOKEN に Contents / Pull requests / Workflows の Read and write が必要です。Settings → Secrets and variables → Actions で登録・更新してください。'+(repo?`\nSecret設定: https://github.com/${repo}/settings/secrets/actions`:''):'scope=runtimeでは追加トークン・AIキーは不要です。')+'\n'
+      +'設定後に Bot update notices → Run workflow から新しく実行してください。APIキーやトークンを入力欄・コメントへ貼らないでください。';
+  }
   const known={
     UPDATE_REPOSITORY:'イベントのリポジトリと実行先が一致しません。導入先のActionsから起動してください。',
     UPDATE_BRANCH:'デフォルトブランチを選んで更新確認を実行してください。',
@@ -204,7 +287,6 @@ export function updateError(error){
     UPDATE_SOURCE:'配布元の取得または形式の確認に失敗しました。GitHub APIの一時的な制限や配布ファイルを確認してください。',
     UPDATE_STATE:'Botの導入記録が不正です。インストーラーの --upgrade で移行してください。',
     CONFIG:'更新範囲はruntimeまたはfullを指定してください。',
-    PR:'更新PRを作成できませんでした。ActionsのPR作成許可を確認してください。',
     STALE:'確認中にブランチが更新されました。新しい実行で再確認してください。'
   };
   return known[error?.code]||'Bot更新の処理に失敗しました。安全なエラー分類: '+(['TypeError','SyntaxError','Error'].includes(error?.name)?error.name:'INTERNAL');
@@ -225,7 +307,7 @@ export async function updates(env=process.env){
   }
   const state=await loadInstallation(gh,event,env,action);if(!state)return;
   if(action==='check'){
-    if(!['schedule','workflow_dispatch'].includes(env.GITHUB_EVENT_NAME))throw new SafeError('UPDATE_EVENT');
+    if(!automaticEvent(event,env))throw new SafeError('UPDATE_EVENT');
     const update=await checkUpdate(gh,state,undefined,scope);
     if(!update)await updateSummary(env,scope==='runtime'?'Bot本体の更新はありません。Actions定義の更新は手動で確認してください。':'Botは最新版です。');
     if(update&&env.GITHUB_OUTPUT)await appendFile(env.GITHUB_OUTPUT,`ready=true\ncommit=${update.commit}\n`);
@@ -233,9 +315,10 @@ export async function updates(env=process.env){
     const writer=env.AI_BOT_UPDATE_TOKEN?new GitHub(gh.repo,env.AI_BOT_UPDATE_TOKEN):null;
     try{await applyUpdate(gh,writer,event,env,state);}catch(error){
       if(error.code==='NOTIFY')throw error;
-      const text=error.code==='STALE'?'確認中にIssueまたはデフォルトブランチが更新されました。変更内容を確認して、次の定期実行、またはRun workflowで再実行してください。':error.code==='UPDATE_CONFLICT'?'Botファイルに独自の変更または保存先の競合があります。上書きせず停止しました。差分を確認して手動で更新してください。':'更新PRを作成できませんでした。トークンの権限と配布元へのアクセスを確認してください。ファイルを直接上書きしていません。';
+      const text=error.code==='PR'?updateError(error,env):error.code==='STALE'?'確認中にIssueまたはデフォルトブランチが更新されました。変更内容を確認して、次の定期実行、またはRun workflowで再実行してください。':error.code==='UPDATE_CONFLICT'?'Botファイルに独自の変更または保存先の競合があります。上書きせず停止しました。差分を確認して手動で更新してください。':'更新PRを作成できませんでした。トークンの権限と配布元へのアクセスを確認してください。ファイルを直接上書きしていません。';
       if(error.code!=='UPDATE_TOKEN'){
-        if(env.AI_BOT_UPDATE_AUTOMATIC==='true')await updateSummary(env,text);
+        // The CLI handler prints the actionable PR guide and Summary once.
+        if(env.AI_BOT_UPDATE_AUTOMATIC==='true'){if(error.code!=='PR')await updateSummary(env,text);}
         else await updateStatus(gh,number(event.issue?.number),updateTarget(event.issue),text);
       }
       throw error;
@@ -243,5 +326,5 @@ export async function updates(env=process.env){
   }else throw new SafeError('CONFIG');
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  try{await updates();}catch(error){const text=updateError(error);console.error(text);if(process.env.GITHUB_STEP_SUMMARY)await appendFile(process.env.GITHUB_STEP_SUMMARY,text+'\n').catch(()=>{});process.exitCode=1;}
+  try{await updates();}catch(error){const text=updateError(error,process.env);console.error(text);if(process.env.GITHUB_STEP_SUMMARY)await appendFile(process.env.GITHUB_STEP_SUMMARY,text+'\n').catch(()=>{});process.exitCode=1;}
 }
