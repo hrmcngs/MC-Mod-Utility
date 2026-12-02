@@ -106,7 +106,7 @@ body.expanded{overflow:hidden}body.expanded header,body.expanded aside,body.expa
 .playback button:disabled{opacity:.35;cursor:default}#next{min-width:44px;height:44px}#play{min-width:48px;height:44px;touch-action:manipulation}.stage video{touch-action:manipulation;user-select:none}#hold-speed{position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:7;padding:7px 14px;border-radius:20px;background:#000b;color:white;pointer-events:none}#hold-speed[hidden]{display:none}#stage-status{position:absolute;top:12px;left:12px;right:12px;z-index:6;margin:0;padding:10px 14px;border-radius:6px;color:#fff;background:#000b;pointer-events:none;font-size:14px}#stage-status[hidden]{display:none}.thumb{overflow:hidden;position:relative}.thumb img[hidden]{display:none}.thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.icon{display:inline-block;vertical-align:middle;flex-shrink:0}.playback button{display:inline-flex;align-items:center;justify-content:center}.logo{display:inline-flex;align-items:center;justify-content:center}#open .icon{width:18px;height:18px}
 </style></head><body>
 <header><div class="brand"><span class="logo">${icons.play}</span>WebM Player</div><input id="search" type="search" placeholder="動画を検索" aria-label="動画一覧を検索"></header>
-<main><section aria-label="動画プレーヤー"><div class="stage"><p id="stage-status" role="status">動画を読み込んでいます…</p><span id="hold-speed" hidden>2倍速 ▶▶</span><video id="video" playsinline preload="metadata"></video><div id="playback-controls" class="playback" aria-label="再生操作"><button id="play" aria-label="再生">${icons.play}</button><button id="next" title="次の動画" aria-label="次の動画">${icons.next}</button><span id="time">0:00 / --:--</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="再生位置"><button id="mute" title="ミュート" aria-label="ミュート" aria-pressed="false">${icons.volume}</button><input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="音量"><button id="expandControl" title="シアターモード" aria-label="シアターモード">${icons.theater}</button><button id="fullControl" title="全画面" aria-label="全画面">${icons.fullscreen}</button></div></div><h1 id="title"></h1><div id="path" class="path"></div><div class="toolbar"><button id="open">${icons.plus} 動画を開く</button><button id="retry">再読み込み</button><button id="compatible">互換再生</button><label>再生速度 <select id="speed" aria-label="再生速度"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>標準</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><button id="loop" aria-pressed="false">ループ</button><button id="fullscreen" aria-pressed="false">動画を拡大</button><button id="windowFullscreen">全画面</button></div><div id="status" role="status">動画プレーヤーを起動しています…</div><p class="hint">画面をクリックで再生・一時停止、ダブルクリックで全画面。再生中に長押しすると、押している間だけ2倍速になります。</p></section>
+<main><section aria-label="動画プレーヤー"><div class="stage"><p id="stage-status" role="status">動画を読み込んでいます…</p><span id="hold-speed" hidden>2倍速 ▶▶</span><video id="video" playsinline preload="metadata"></video><div id="playback-controls" class="playback" aria-label="再生操作"><button id="play" aria-label="再生">${icons.play}</button><button id="next" title="次の動画" aria-label="次の動画">${icons.next}</button><span id="time">0:00 / --:--</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="再生位置"><button id="mute" title="ミュート" aria-label="ミュート" aria-pressed="false">${icons.volume}</button><input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="音量"><button id="expandControl" title="シアターモード" aria-label="シアターモード">${icons.theater}</button><button id="fullControl" title="全画面" aria-label="全画面">${icons.fullscreen}</button></div></div><h1 id="title"></h1><div id="path" class="path"></div><div class="toolbar"><button id="open">${icons.plus} 動画を開く</button><button id="retry">再読み込み</button><button id="compatible">互換再生</button><label>再生速度 <select id="speed" aria-label="再生速度"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>標準</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><button id="loop" aria-pressed="false">ループ</button><button id="fullscreen" aria-pressed="false">動画を拡大</button><button id="windowFullscreen">全画面</button></div><div id="status" role="status">動画プレーヤーを起動しています…</div><p class="hint">画面をクリックで再生・一時停止、ダブルクリックで全画面。左右の矢印キーで10秒移動。再生中に長押しすると、押している間だけ2倍速になります。</p></section>
 <aside><h2>ワークスペースの動画 <span id="count"></span></h2><div id="list"></div><p id="empty" hidden>一致する動画がありません。</p><p class="hint">WebMを最大200件表示。追加した動画はエディターを開き直すと反映されます。</p></aside></main>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
@@ -139,6 +139,9 @@ function effectiveDuration() {
  return Number.isFinite(video.duration) && video.duration > 0 ? video.duration : knownDuration;
 }
 function updatePlayback() {
+ const duration = effectiveDuration();
+ if (Number.isFinite(duration) && duration > 0) knownDuration = duration;
+ document.getElementById('seek').disabled = !(duration > 0);
  const active = playRequested || !video.paused;
  const playIcon = active ? 'pause' : 'play';
  if (playIcon !== renderedPlayIcon) { document.getElementById('play').innerHTML = icons[playIcon]; renderedPlayIcon = playIcon; }
@@ -237,20 +240,28 @@ document.getElementById('seek').addEventListener('input', event => {
  scrubbing = true;
  document.getElementById('time').textContent = formatTime(Number(event.target.value) / 1000 * effectiveDuration()) + ' / ' + formatTime(effectiveDuration());
 });
-document.getElementById('seek').addEventListener('change', event => {
+function seekTo(target) {
  const duration = effectiveDuration();
- const position = Math.max(0, Math.min(Math.max(0, duration - 0.1), Number(event.target.value) / 1000 * duration));
  scrubbing = false;
- if (!(duration > 0)) return;
+ if (!(duration > 0) || !Number.isFinite(target)) return;
+ cancelScreenClick(); cancelVideoPress();
+ const position = Math.max(0, Math.min(Math.max(0, duration - 0.1), target));
  const local = position - playbackOffset;
- let available = !converting && playbackOffset === 0;
+ let available = !preparing && !converting && playbackOffset === 0;
  const buffered = video.buffered;
- if (buffered) for (let i = 0; i < buffered.length; i++) {
+ if (!preparing && buffered) for (let i = 0; i < buffered.length; i++) {
   if (local >= buffered.start(i) && local <= buffered.end(i)) available = true;
  }
- if (available) { video.currentTime = local; updatePlayback(); }
- else if (entries[selected].canPrepare) select(selected, true, playRequested || !video.paused, position);
+ if (available) {
+  try { video.currentTime = local; updatePlayback(); return; } catch { /* Reopen at the requested position if the source cannot seek. */ }
+ }
+ if (entries[selected].canPrepare) select(selected, true, playRequested || !video.paused, position);
+ else updatePlayback();
+}
+document.getElementById('seek').addEventListener('change', event => {
+ seekTo(Number(event.target.value) / 1000 * effectiveDuration());
 });
+document.getElementById('seek').addEventListener('pointercancel', () => { scrubbing = false; updatePlayback(); });
 document.getElementById('seek').addEventListener('blur', () => { scrubbing = false; updatePlayback(); });
 document.getElementById('mute').addEventListener('click', () => { video.muted = !video.muted; });
 document.getElementById('volume').addEventListener('input', event => { video.volume = Number(event.target.value); video.muted = video.volume === 0; });
@@ -395,6 +406,13 @@ function expandVideo(expanded) {
 document.getElementById('fullscreen').addEventListener('click', () => expandVideo(!document.body.classList.contains('expanded')));
 document.getElementById('windowFullscreen').addEventListener('click', toggleFullscreen);
 document.addEventListener('keydown', event => {
+ const target = event.target;
+ const editing = target?.isContentEditable || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT' || (target?.tagName === 'INPUT' && target.id !== 'seek');
+ if (!editing && !event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+  event.preventDefault();
+  seekTo(playbackOffset + (video.currentTime || 0) + (event.key === 'ArrowRight' ? 10 : -10));
+  return;
+ }
  if (event.key === 'Escape' && document.body.classList.contains('expanded')) {
   if (immersive) void exitFullscreen();
   else expandVideo(false);
